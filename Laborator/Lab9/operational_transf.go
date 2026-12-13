@@ -31,6 +31,33 @@ type Server struct {
 	inbox    chan Message
 }
 
+func IT(o1, o2 Operation) Operation {
+	if o1.t == "noop" || o2.t == "noop" {
+		return o1
+	}
+	switch {
+	case o1.t == "ins" && o2.t == "ins":
+		if o2.p < o1.p || (o1.p == o2.p && o2.id < o1.id) {
+			o1.p++
+		}
+	case o1.t == "ins" && o2.t == "del":
+		//a char was inserted on the pos or before the pos we want to delete
+		if o2.p < o1.p {
+			o1.p--
+		}
+	case o1.t == "del" && o2.t == "ins":
+		if o2.p <= o1.p {
+			o1.p++
+		}
+	case o1.t == "del" && o2.t == "del":
+		if o2.p < o1.p {
+			o1.p--
+		} else if o2.p == o1.p {
+			return Operation{t: "noop", id: o1.id}
+		}
+	}
+	return o1
+}
 func apply(doc []rune, op Operation) []rune {
 	//apply a change to the document
 	switch op.t {
@@ -68,13 +95,55 @@ func procServer(server *Server, clients []*Client, wg *sync.WaitGroup) {
 	defer wg.Done()
 	for mes := range server.inbox {
 		if mes.t == "SEND" {
-
+			server.document = apply(server.document, mes.op)
+			rep := make(chan string, server.n)
+			for i := range server.n {
+				if i != mes.src {
+					clients[i].inbox <- Message{t: "RECV", op: mes.op, src: mes.src, ch: rep}
+				}
+			}
+			ack := 0
+			//send acknowledgment to every client about the update
+			for ack < server.n-1 {
+				<-rep
+				ack++
+			}
+			//we let the client know that the op was applied and the message has been sent to everyone
+			mes.ch <- ""
 		}
 	}
 }
-
+func procClient(client *Client, server *Server, wg *sync.WaitGroup) {
+	defer wg.Done()
+	for mes := range client.inbox {
+		switch mes.t {
+		case "READ":
+			mes.ch <- "\"" + string(client.local_copy) + "\""
+		case "INS", "DEL":
+			//we apply the operation locally
+			client.local_copy = apply(client.local_copy, mes.op)
+			//we save the operation in the buffer to send it to the server
+			client.buffer = append(client.buffer, mes.op)
+			//we announce that the operation has been applied and ended
+			mes.ch <- ""
+		case "SYNC":
+			//we send the operations from the clients buffer to the server and wait to send them to the other clients before sneding the next one
+			for _, op := range client.buffer {
+				rep := make(chan string, 1)
+				server.inbox <- Message{t: "SEND", op: op, src: mes.src, ch: rep}
+				<-rep
+			}
+			client.buffer = []Operation{}
+			mes.ch <- ""
+		case "RECV":
+			//the server sent an operation from another client, concurrent with the ones we have
+			receive(client, mes.op)
+			mes.ch <- "ACK"
+		}
+	}
+}
 func operationalTransf(n int, cmd []Message) []string {
-	server := Server{document: []rune{}, n: n, inbox: make(chan Message, n)}
+	server := &Server{document: []rune{}, n: n, inbox: make(chan Message, n)}
 	clients := make([]*Client, n)
 	for i := range n {
 		clients[i] = &Client{id: i, local_copy: []rune{}, buffer: []Operation{}, inbox: make(chan Message, n)}
@@ -82,7 +151,34 @@ func operationalTransf(n int, cmd []Message) []string {
 	wg := sync.WaitGroup{}
 	wg.Add(n + 1)
 	go procServer(server, clients, &wg)
+	for i := range n {
+		go procClient(clients[i], server, &wg)
+	}
+	res := []string{}
+	for _, c := range cmd {
+		//we want the main to wait for every command to finish before the next one so we make a personal reply channel
+		rep := make(chan string, 1)
+		switch c.t {
+		case "INS", "DEL":
+			clients[c.src].inbox <- Message{t: c.t, op: c.op, src: c.src, ch: rep}
+			<-rep
+		case "READ":
+			clients[c.src].inbox <- Message{t: "READ", src: c.src, ch: rep}
+			res = append(res, <-rep)
 
+		case "SYNC":
+			for i := range n {
+				clients[i].inbox <- Message{t: "SYNC", src: i, ch: rep}
+				<-rep
+			}
+		}
+	}
+	for i := range n {
+		close(clients[i].inbox)
+	}
+	close(server.inbox)
+	wg.Wait()
+	return res
 }
 
 func main() {
